@@ -1,0 +1,272 @@
+id: stock_sync_daily
+namespace: stock.sync
+description: Daily A-share market data sync and consistency checks for stock-sync.
+
+labels:
+  env: example
+  app: stock-sync
+
+concurrency:
+  limit: 1
+  behavior: QUEUE
+
+inputs:
+  - id: run_consistency
+    type: BOOLEAN
+    defaults: true
+    description: Run sampled source-vs-database consistency checks after gap checks.
+
+  - id: consistency_sample_size
+    type: INT
+    defaults: 5
+    description: Fixed historical sample size for stock-sync check-consistency.
+
+  - id: recent_random_size
+    type: INT
+    defaults: 3
+    description: Random samples from recent open days.
+
+  - id: history_random_size
+    type: INT
+    defaults: 5
+    description: Random samples from all completed history.
+
+  - id: recent_sync_open_days
+    type: INT
+    defaults: 10
+    description: Force-refresh this many recent open trading days in each market sync task.
+
+  - id: fundamental_periods
+    type: INT
+    defaults: 4
+    description: Force-refresh this many recent quarter-end periods for fundamentals tables.
+
+variables:
+  project_dir: /opt/stock-sync-tushare
+  container_image: node:18.16.1
+
+tasks:
+  - id: show_config
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        .venv/bin/stock-sync config
+
+  - id: refresh_reference_data
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT30M
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        .venv/bin/stock-sync refresh-trade-cal
+        .venv/bin/stock-sync refresh-stock-basic
+        .venv/bin/stock-sync refresh-index-basic
+        .venv/bin/stock-sync refresh-ths-index
+
+  - id: sync_market_tables
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT6H
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        RECENT_DAYS="{{ inputs.recent_sync_open_days }}"
+        RANGE=$(.venv/bin/python - "${RECENT_DAYS}" <<'PY'
+        import sys
+
+        from stock_sync.db.state import latest_checkable_trade_date, open_trade_dates_between
+        from stock_sync.config import get_settings
+
+        recent_days = int(sys.argv[1])
+        if recent_days < 1:
+            raise SystemExit("recent_sync_open_days must be at least 1")
+
+        end_date = latest_checkable_trade_date()
+        dates = open_trade_dates_between(get_settings().default_start_date, end_date)
+        selected = dates[-recent_days:]
+        if not selected:
+            raise SystemExit("no checkable trading dates found")
+        print(selected[0].isoformat(), selected[-1].isoformat())
+        PY
+        )
+        START_DATE="${RANGE% *}"
+        END_DATE="${RANGE#* }"
+
+        for TABLE_COMMAND in \
+          "daily:backfill-daily" \
+          "adj_factor:backfill-adj-factor" \
+          "daily_basic:backfill-daily-basic" \
+          "index_daily:backfill-index-daily" \
+          "ths_daily:backfill-ths-daily" \
+          "dc_index:backfill-dc-index" \
+          "dc_daily:backfill-dc-daily" \
+          "stk_limit:backfill-stk-limit" \
+          "limit_list_d:backfill-limit-list-d" \
+          "limit_cpt_list:backfill-limit-cpt-list" \
+          "suspend_d:backfill-suspend-d" \
+          "stock_st:backfill-stock-st" \
+          "margin_detail:backfill-margin-detail" \
+          "moneyflow:backfill-moneyflow" \
+          "moneyflow_dc:backfill-moneyflow-dc" \
+          "moneyflow_ths:backfill-moneyflow-ths" \
+          "top_list:backfill-top-list" \
+          "top_inst:backfill-top-inst"; do
+          TABLE="${TABLE_COMMAND%%:*}"
+          COMMAND="${TABLE_COMMAND#*:}"
+          echo "sync ${TABLE} ${START_DATE}..${END_DATE}"
+          .venv/bin/stock-sync "${COMMAND}" --start "${START_DATE}" --end "${END_DATE}" --force
+        done
+
+  - id: sync_fundamentals
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT2H
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        .venv/bin/stock-sync backfill-fundamentals-all --periods "{{ inputs.fundamental_periods }}"
+
+  - id: check_gaps
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT10M
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        RECENT_DAYS="{{ inputs.recent_sync_open_days }}"
+        RANGE=$(.venv/bin/python - "${RECENT_DAYS}" <<'PY'
+        import sys
+
+        from stock_sync.db.state import latest_checkable_trade_date, open_trade_dates_between
+        from stock_sync.config import get_settings
+
+        recent_days = int(sys.argv[1])
+        if recent_days < 1:
+            raise SystemExit("recent_sync_open_days must be at least 1")
+
+        end_date = latest_checkable_trade_date()
+        dates = open_trade_dates_between(get_settings().default_start_date, end_date)
+        selected = dates[-recent_days:]
+        if not selected:
+            raise SystemExit("no checkable trading dates found")
+        print(selected[0].isoformat(), selected[-1].isoformat())
+        PY
+        )
+        START_DATE="${RANGE% *}"
+        END_DATE="${RANGE#* }"
+        STATUS=0
+        for TABLE in \
+          daily \
+          adj_factor \
+          daily_basic \
+          index_daily \
+          ths_daily \
+          dc_index \
+          dc_daily \
+          stk_limit \
+          limit_list_d \
+          limit_cpt_list \
+          suspend_d \
+          stock_st \
+          margin_detail \
+          moneyflow \
+          moneyflow_dc \
+          moneyflow_ths \
+          top_list \
+          top_inst; do
+          .venv/bin/stock-sync gaps --table "${TABLE}" --start "${START_DATE}" --end "${END_DATE}" || STATUS=$?
+        done
+        exit "${STATUS}"
+
+  - id: check_consistency
+    type: io.kestra.plugin.scripts.shell.Commands
+    runIf: "{{ inputs.run_consistency }}"
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT45M
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        RECENT_DAYS="{{ inputs.recent_sync_open_days }}"
+        RANGE=$(.venv/bin/python - "${RECENT_DAYS}" <<'PY'
+        import sys
+
+        from stock_sync.db.state import latest_checkable_trade_date, open_trade_dates_between
+        from stock_sync.config import get_settings
+
+        recent_days = int(sys.argv[1])
+        if recent_days < 1:
+            raise SystemExit("recent_sync_open_days must be at least 1")
+
+        end_date = latest_checkable_trade_date()
+        dates = open_trade_dates_between(get_settings().default_start_date, end_date)
+        selected = dates[-recent_days:]
+        if not selected:
+            raise SystemExit("no checkable trading dates found")
+        print(selected[0].isoformat(), selected[-1].isoformat())
+        PY
+        )
+        START_DATE="${RANGE% *}"
+        END_DATE="${RANGE#* }"
+        .venv/bin/stock-sync check-consistency \
+          --start "${START_DATE}" \
+          --end "${END_DATE}" \
+          --tables daily,adj_factor,daily_basic,index_daily,ths_daily,dc_index,dc_daily,stk_limit,limit_list_d,limit_cpt_list,suspend_d,stock_st,margin_detail,moneyflow,moneyflow_dc,moneyflow_ths \
+          --sample-size "{{ inputs.consistency_sample_size }}" \
+          --recent-random-size "{{ inputs.recent_random_size }}" \
+          --history-random-size "{{ inputs.history_random_size }}"
+
+triggers:
+  - id: weekday_after_close
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "30 17 * * MON-FRI"
+    timezone: Asia/Shanghai
+
+errors:
+  - id: log_failure
+    type: io.kestra.plugin.core.log.Log
+    message: "stock-sync daily workflow failed: namespace={{ flow.namespace }} flow={{ flow.id }} execution={{ execution.id }}"

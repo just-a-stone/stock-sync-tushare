@@ -1,0 +1,288 @@
+id: stock_sync_initial_load
+namespace: stock.sync
+description: Manual first-time schema initialization and historical backfill for stock-sync.
+
+labels:
+  env: example
+  app: stock-sync
+  purpose: initial-load
+
+concurrency:
+  limit: 1
+  behavior: QUEUE
+
+inputs:
+  - id: start_date
+    type: STRING
+    defaults: "2000-01-01"
+    description: Earliest open trading date to backfill for tables without a later table-specific start date.
+
+  - id: end_date
+    type: STRING
+    required: false
+    description: Latest open trading date to backfill. Defaults to stock-sync latest_checkable_trade_date().
+
+  - id: force
+    type: BOOLEAN
+    defaults: false
+    description: Rewrite dates already marked success.
+
+  - id: decompress
+    type: BOOLEAN
+    defaults: false
+    description: Allow decompressing TimescaleDB chunks before rewriting.
+
+  - id: fundamental_periods
+    type: INT
+    defaults: 8
+    description: Refresh this many recent quarter-end periods for fundamentals tables.
+
+  - id: run_consistency
+    type: BOOLEAN
+    defaults: true
+    description: Run sampled source-vs-database consistency checks after backfill.
+
+  - id: consistency_sample_size
+    type: INT
+    defaults: 5
+    description: Fixed historical sample size for stock-sync check-consistency.
+
+  - id: recent_random_size
+    type: INT
+    defaults: 3
+    description: Random samples from recent open days.
+
+  - id: history_random_size
+    type: INT
+    defaults: 5
+    description: Random samples from all completed history.
+
+variables:
+  project_dir: /opt/stock-sync-tushare
+  container_image: node:18.16.1
+
+tasks:
+  - id: show_config
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        .venv/bin/stock-sync config
+
+  - id: init_and_refresh_reference_data
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT1H
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        .venv/bin/stock-sync init-db
+        .venv/bin/stock-sync refresh-trade-cal
+        .venv/bin/stock-sync refresh-stock-basic
+        .venv/bin/stock-sync refresh-index-basic
+        .venv/bin/stock-sync refresh-ths-index
+
+  - id: backfill_market_tables
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT24H
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        START_DATE="{{ inputs.start_date }}"
+        END_DATE="{{ inputs.end_date }}"
+        FORCE="{{ inputs.force }}"
+        DECOMPRESS="{{ inputs.decompress }}"
+
+        if [ -z "${END_DATE}" ]; then
+          END_DATE=$(.venv/bin/python - <<'PY'
+        from stock_sync.db.state import latest_checkable_trade_date
+
+        print(latest_checkable_trade_date().isoformat())
+        PY
+          )
+        fi
+
+        EXTRA_ARGS=""
+        if [ "${FORCE}" = "true" ]; then
+          EXTRA_ARGS="${EXTRA_ARGS} --force"
+        fi
+        if [ "${DECOMPRESS}" = "true" ]; then
+          EXTRA_ARGS="${EXTRA_ARGS} --decompress"
+        fi
+
+        for TABLE_COMMAND in \
+          "daily:backfill-daily:2000-01-01" \
+          "adj_factor:backfill-adj-factor:2000-01-01" \
+          "daily_basic:backfill-daily-basic:2000-01-01" \
+          "index_daily:backfill-index-daily:2000-01-01" \
+          "ths_daily:backfill-ths-daily:2000-01-01" \
+          "dc_index:backfill-dc-index:2026-05-20" \
+          "dc_daily:backfill-dc-daily:2026-05-20" \
+          "stk_limit:backfill-stk-limit:2009-12-31" \
+          "limit_list_d:backfill-limit-list-d:2019-11-28" \
+          "limit_cpt_list:backfill-limit-cpt-list:2023-11-13" \
+          "suspend_d:backfill-suspend-d:2000-01-01" \
+          "stock_st:backfill-stock-st:2024-07-01" \
+          "margin_detail:backfill-margin-detail:2011-01-04" \
+          "moneyflow:backfill-moneyflow:2024-01-02" \
+          "moneyflow_dc:backfill-moneyflow-dc:2024-01-02" \
+          "moneyflow_ths:backfill-moneyflow-ths:2024-12-19" \
+          "top_list:backfill-top-list:2005-01-01" \
+          "top_inst:backfill-top-inst:2005-01-01"; do
+          TABLE="${TABLE_COMMAND%%:*}"
+          REMAINDER="${TABLE_COMMAND#*:}"
+          COMMAND="${REMAINDER%%:*}"
+          TABLE_START="${REMAINDER#*:}"
+          EFFECTIVE_START=$(.venv/bin/python - "${START_DATE}" "${TABLE_START}" <<'PY'
+        import sys
+        from datetime import date
+
+        start_date = date.fromisoformat(sys.argv[1])
+        table_start = date.fromisoformat(sys.argv[2])
+        print(max(start_date, table_start).isoformat())
+        PY
+          )
+          echo "initial backfill ${TABLE} ${EFFECTIVE_START}..${END_DATE}"
+          # shellcheck disable=SC2086
+          .venv/bin/stock-sync "${COMMAND}" --start "${EFFECTIVE_START}" --end "${END_DATE}" ${EXTRA_ARGS}
+        done
+
+  - id: backfill_fundamentals
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT3H
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        .venv/bin/stock-sync backfill-fundamentals-all --periods "{{ inputs.fundamental_periods }}"
+
+  - id: check_gaps
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT30M
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        START_DATE="{{ inputs.start_date }}"
+        END_DATE="{{ inputs.end_date }}"
+
+        if [ -z "${END_DATE}" ]; then
+          END_DATE=$(.venv/bin/python - <<'PY'
+        from stock_sync.db.state import latest_checkable_trade_date
+
+        print(latest_checkable_trade_date().isoformat())
+        PY
+          )
+        fi
+
+        STATUS=0
+        for TABLE_COMMAND in \
+          "daily:2000-01-01" \
+          "adj_factor:2000-01-01" \
+          "daily_basic:2000-01-01" \
+          "index_daily:2000-01-01" \
+          "ths_daily:2000-01-01" \
+          "dc_index:2026-05-20" \
+          "dc_daily:2026-05-20" \
+          "stk_limit:2009-12-31" \
+          "limit_list_d:2019-11-28" \
+          "limit_cpt_list:2023-11-13" \
+          "suspend_d:2000-01-01" \
+          "stock_st:2024-07-01" \
+          "margin_detail:2011-01-04" \
+          "moneyflow:2024-01-02" \
+          "moneyflow_dc:2024-01-02" \
+          "moneyflow_ths:2024-12-19" \
+          "top_list:2005-01-01" \
+          "top_inst:2005-01-01"; do
+          TABLE="${TABLE_COMMAND%%:*}"
+          TABLE_START="${TABLE_COMMAND#*:}"
+          EFFECTIVE_START=$(.venv/bin/python - "${START_DATE}" "${TABLE_START}" <<'PY'
+        import sys
+        from datetime import date
+
+        start_date = date.fromisoformat(sys.argv[1])
+        table_start = date.fromisoformat(sys.argv[2])
+        print(max(start_date, table_start).isoformat())
+        PY
+          )
+          .venv/bin/stock-sync gaps --table "${TABLE}" --start "${EFFECTIVE_START}" --end "${END_DATE}" || STATUS=$?
+        done
+        exit "${STATUS}"
+
+  - id: check_consistency
+    type: io.kestra.plugin.scripts.shell.Commands
+    runIf: "{{ inputs.run_consistency }}"
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      networkMode: host
+      volumes:
+        - "{{ vars.project_dir }}:{{ vars.project_dir }}"
+    containerImage: "{{ vars.container_image }}"
+    timeout: PT2H
+    commands:
+      - |
+        set -eu
+        cd "{{ vars.project_dir }}"
+        START_DATE="{{ inputs.start_date }}"
+        END_DATE="{{ inputs.end_date }}"
+
+        if [ -z "${END_DATE}" ]; then
+          END_DATE=$(.venv/bin/python - <<'PY'
+        from stock_sync.db.state import latest_checkable_trade_date
+
+        print(latest_checkable_trade_date().isoformat())
+        PY
+          )
+        fi
+
+        .venv/bin/stock-sync check-consistency \
+          --start "${START_DATE}" \
+          --end "${END_DATE}" \
+          --tables daily,adj_factor,daily_basic,index_daily,ths_daily,dc_index,dc_daily,stk_limit,limit_list_d,limit_cpt_list,suspend_d,stock_st,margin_detail,moneyflow,moneyflow_dc,moneyflow_ths \
+          --sample-size "{{ inputs.consistency_sample_size }}" \
+          --recent-random-size "{{ inputs.recent_random_size }}" \
+          --history-random-size "{{ inputs.history_random_size }}"
+
+errors:
+  - id: log_failure
+    type: io.kestra.plugin.core.log.Log
+    message: "stock-sync initial load workflow failed: namespace={{ flow.namespace }} flow={{ flow.id }} execution={{ execution.id }}"
